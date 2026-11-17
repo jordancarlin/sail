@@ -124,6 +124,7 @@ let c_options =
           Arg.Set C_backend.optimize_hoist_allocations;
           Arg.Set Initial_check.opt_fast_undefined;
           Arg.Set C_backend.optimize_alias;
+          Arg.Set C_backend.optimize_inline_enum_cases;
         ],
       "turn on optimizations for C/C++ compilation"
     );
