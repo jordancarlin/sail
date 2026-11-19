@@ -896,9 +896,160 @@ end
 
 let remove_stack_clears ctx = visit_cdefs (new Remove_stack_clears.visitor ctx)
 
+(** This optimization looks for patterns of the form:
+
+    {v
+       create x : t;
+       x = p;
+       // reads of x, and no changes to x or to the root of p
+       kill x;
+    v}
+
+    where [p] is a path into a local variable: the variable itself, a struct field, a tuple member, a constructor
+    argument, or the head or tail of a list. The variable [x] is removed and each read of [x] reads [p] directly. This
+    removes the copy and the kill, which for lists is a reference count update. For a list tail, it also lets a
+    recursive call on the tail be a tail call. *)
+module Borrow_paths = struct
+  let rec path_root = function
+    | V_id ((Name _ as root), _) -> Some root
+    | V_field (cval, _, _) | V_tuple_member (cval, _, _) | V_ctor_unwrap (cval, _, _) -> path_root cval
+    | V_call ((List_hd | List_tl), [cval]) -> path_root cval
+    | _ -> None
+
+  let rec clexp_names = function
+    | CL_id (id, _) -> NameSet.singleton id
+    | CL_rmw (read, write, _) -> NameSet.of_list [read; write]
+    | CL_field (clexp, _, _) | CL_tuple (clexp, _) | CL_addr clexp -> clexp_names clexp
+    | CL_void _ -> NameSet.empty
+
+  let creturn_names = function
+    | CR_one clexp -> clexp_names clexp
+    | CR_multi clexps -> List.fold_left (fun ns clexp -> NameSet.union ns (clexp_names clexp)) NameSet.empty clexps
+
+  (* True if the instructions can be changed: x is only read, root is
+     not changed, and there is no raw C that can refer to x. *)
+  let rec safe x root instrs = List.for_all (safe_instr x root) instrs
+
+  and safe_instr x root (I_aux (aux, _) as instr) =
+    match aux with
+    | I_clear (_, id) when Name.compare id x = 0 -> true
+    | I_clear (_, id) -> Name.compare id root <> 0
+    | I_if (_, then_instrs, else_instrs) -> safe x root then_instrs && safe x root else_instrs
+    | I_block instrs | I_try_block instrs -> safe x root instrs
+    | I_raw _ -> false
+    | I_copy (clexp, _) -> (not (NameSet.mem x (clexp_names clexp))) && not (NameSet.mem root (clexp_names clexp))
+    | I_funcall (creturn, _, _, _) ->
+        (not (NameSet.mem x (creturn_names creturn))) && not (NameSet.mem root (creturn_names creturn))
+    | _ ->
+        let writes = instr_writes ~direct:true instr in
+        (not (NameSet.mem x writes)) && not (NameSet.mem root writes)
+
+  let subst x path instrs =
+    let f = function V_id (id, _) when Name.compare id x = 0 -> path | cval -> cval in
+    let remove_clear = function I_aux (I_clear (_, id), _) when Name.compare id x = 0 -> false | _ -> true in
+    filter_instrs remove_clear (List.map (map_instr_cval f) instrs)
+
+  let rec opt = function
+    | (I_aux (I_decl (ctyp, x), _) as decl) :: (I_aux (I_copy (CL_id (x', ctyp'), path), _) as copy) :: instrs
+      when Name.compare x x' = 0 && ctyp_equal ctyp ctyp' && ctyp_equal ctyp (cval_ctyp path) -> (
+        match path_root path with
+        | Some root when Name.compare root x <> 0 && safe x root instrs -> opt (subst x path instrs)
+        | _ -> decl :: copy :: opt instrs
+      )
+    | I_aux (I_block block, aux) :: instrs -> I_aux (I_block (opt block), aux) :: opt instrs
+    | I_aux (I_try_block block, aux) :: instrs -> I_aux (I_try_block (opt block), aux) :: opt instrs
+    | I_aux (I_if (cval, then_instrs, else_instrs), aux) :: instrs ->
+        I_aux (I_if (cval, opt then_instrs, opt else_instrs), aux) :: opt instrs
+    | instr :: instrs -> instr :: opt instrs
+    | [] -> []
+end
+
+(** In a function with a stack return value, this optimization finds calls to the function itself where the result goes
+    only to the return value:
+
+    {v
+       t = f(args);
+       // only jumps, labels, exception checks, and copies of t
+       return t;
+    v}
+
+    The call is changed to write the return variable and return at once. The C compiler can then remove the tail
+    recursion. The exception check after the call is not needed, because the caller checks for an exception after the
+    call. *)
+module Self_tail_calls = struct
+  let rewrite ctx fid ret ret_ctyp instrs =
+    let instrs = Array.of_list instrs in
+    let n = Array.length instrs in
+    let labels = Hashtbl.create 16 in
+    Array.iteri
+      (fun i instr -> match instr with I_aux (I_label label, _) -> Hashtbl.replace labels label i | _ -> ())
+      instrs;
+    let rec to_return i carrier steps =
+      if steps > 64 || i >= n then false
+      else (
+        match instrs.(i) with
+        | I_aux ((I_label _ | I_comment _), _) -> to_return (i + 1) carrier (steps + 1)
+        | I_aux (I_goto label, _) -> (
+            match Hashtbl.find_opt labels label with Some j -> to_return j carrier (steps + 1) | None -> false
+          )
+        | I_aux (I_jump (V_id (Have_exception _, _), _), _) -> to_return (i + 1) carrier (steps + 1)
+        | I_aux (I_copy (CL_id (y, y_ctyp), V_id (c, c_ctyp)), _)
+          when Name.compare c carrier = 0 && ctyp_equal y_ctyp c_ctyp ->
+            to_return (i + 1) y (steps + 1)
+        | I_aux (I_clear (ctyp, _), _) when is_stack_ctyp ctx ctyp -> to_return (i + 1) carrier (steps + 1)
+        | I_aux (I_return (V_id (c, _)), _) -> Name.compare c carrier = 0 && Name.compare c ret = 0
+        | _ -> false
+      )
+    in
+    let changed = ref false in
+    let rewrite_instr i = function
+      | I_aux (I_funcall (CR_one (CL_id (t, ctyp)), Call, (id, []), args), aux)
+        when Id.compare id fid = 0 && ctyp_equal ctyp ret_ctyp && to_return (i + 1) t 0 ->
+          changed := true;
+          [
+            I_aux (I_funcall (CR_one (CL_id (ret, ctyp)), Call, (id, []), args), aux);
+            I_aux (I_return (V_id (ret, ctyp)), aux);
+          ]
+      | instr -> [instr]
+    in
+    let instrs = List.concat (List.mapi rewrite_instr (Array.to_list instrs)) in
+    if !changed then Some instrs else None
+
+  let rec calls_self fid instrs =
+    List.exists
+      (function
+        | I_aux (I_funcall (_, Call, (id, _), _), _) -> Id.compare id fid = 0
+        | I_aux (I_if (_, then_instrs, else_instrs), _) -> calls_self fid then_instrs || calls_self fid else_instrs
+        | I_aux ((I_block instrs | I_try_block instrs), _) -> calls_self fid instrs
+        | _ -> false
+        )
+      instrs
+end
+
+let self_tail_calls ctx = function
+  | CDef_aux (CDef_fundef (fid, Return_plain, args, (I_aux (I_decl _, _) :: _ as body)), def_annot)
+    when Self_tail_calls.calls_self fid body -> (
+      (* Flattening renames the variables, including the return variable. *)
+      match Jib_optimize.flatten_instrs body with
+      | I_aux (I_decl (ret_ctyp, ret), _) :: _ as flat -> (
+          match Self_tail_calls.rewrite ctx fid ret ret_ctyp flat with
+          | Some body -> [CDef_aux (CDef_fundef (fid, Return_plain, args, body), def_annot)]
+          | None -> [CDef_aux (CDef_fundef (fid, Return_plain, args, body), def_annot)]
+        )
+      | _ -> [CDef_aux (CDef_fundef (fid, Return_plain, args, body), def_annot)]
+    )
+  | cdef -> [cdef]
+
+let borrow_paths = function
+  | CDef_aux (CDef_fundef (function_id, heap_return, args, body), def_annot) ->
+      [CDef_aux (CDef_fundef (function_id, heap_return, args, Borrow_paths.opt body), def_annot)]
+  | cdef -> [cdef]
+
 let optimize ~have_rts ctx recursive_functions cdefs =
   let nothing cdefs = cdefs in
   cdefs
+  |> (if !optimize_alias then List.concat_map borrow_paths else nothing)
+  |> (if !optimize_alias then List.concat_map (self_tail_calls ctx) else nothing)
   |> (if !optimize_alias then List.concat_map remove_alias else nothing)
   |> (if !optimize_alias then combine_variables ctx else nothing)
   (* We need the runtime to initialize hoisted allocations *)
@@ -1370,6 +1521,9 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
   let squash_empty docs = List.filter (fun doc -> requirement doc > 0) docs
   let sq_separate_map sep f xs = separate sep (squash_empty (List.map f xs))
 
+  (* The return variable of the function that is being generated, if it has a stack return value. *)
+  let current_return : (name * ctyp) option ref = ref None
+
   let rec codegen_instr fid ctx (I_aux (instr, (_, l))) =
     match instr with
     | I_decl (ctyp, id) when is_stack_ctyp ctx ctyp -> ksprintf string "  %s %s;" (sgen_ctyp ctyp) (sgen_name id)
@@ -1574,9 +1728,16 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
           | ctyp -> c_error ("Cannot create undefined value for type: " ^ string_of_ctyp ctyp)
         in
         let ret, prev = codegen_exn_return ctyp in
-        separate_map hardline (fun str -> string ("  " ^ str)) (List.rev prev)
-        ^^ hardline
-        ^^ string (Printf.sprintf "  return %s;" ret)
+        (* Return the variable that the other returns use, so that the C
+           compiler can use the return value slot for it. *)
+        let return_lines =
+          match !current_return with
+          | Some (gs, ret_ctyp) when ctyp_equal ctyp ret_ctyp ->
+              let gs = sgen_name gs in
+              [Printf.sprintf "%s = %s;" gs ret; Printf.sprintf "return %s;" gs]
+          | _ -> [Printf.sprintf "return %s;" ret]
+        in
+        separate_map hardline (fun str -> string ("  " ^ str)) (List.rev prev @ return_lines)
     | I_comment str -> string ("  /* " ^ str ^ " */")
     | I_label str -> string (str ^ ": ;")
     | I_goto str -> string (Printf.sprintf "  goto %s;" str)
@@ -2292,13 +2453,14 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
                      )
                 ^^ hardline
           in
-          [
-            FunctionDefinition
-              (function_header ^^ string "{"
-              ^^ jump 0 2 (separate_map hardline (codegen_instr id ctx) instrs)
-              ^^ hardline ^^ string "}"
-              );
-          ]
+          (current_return :=
+             match (ret_arg, instrs) with
+             | Return_plain, I_aux (I_decl (ctyp, gs), _) :: _ when ctyp_equal ctyp ret_ctyp -> Some (gs, ctyp)
+             | _ -> None
+          );
+          let body = separate_map hardline (codegen_instr id ctx) instrs in
+          current_return := None;
+          [FunctionDefinition (function_header ^^ string "{" ^^ jump 0 2 body ^^ hardline ^^ string "}")]
         )
     | CDef_type ctype_def -> codegen_type_def ctx ctype_def
     | CDef_startup (id, instrs) ->
