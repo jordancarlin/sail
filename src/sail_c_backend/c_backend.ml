@@ -674,6 +674,29 @@ let fix_early_stack_return ret ret_ctyp instrs =
   in
   rewrite_return instrs
 
+(* Approximate size in bytes of a stack type. *)
+let rec stack_ctyp_size l ctx ctyp =
+  match ctyp with
+  | CT_sbits _ -> 16
+  | CT_fint n when n > 64 -> 16
+  | CT_struct _ ->
+      let _, fields = struct_field_bindings l ctx ctyp in
+      Bindings.fold (fun _ ctyp n -> n + stack_ctyp_size l ctx ctyp) fields 0
+  | CT_variant _ ->
+      let _, ctors = variant_constructor_bindings l ctx ctyp in
+      8 + Bindings.fold (fun _ ctyp n -> max n (stack_ctyp_size l ctx ctyp)) ctors 0
+  | CT_tup ctyps -> List.fold_left (fun n ctyp -> n + stack_ctyp_size l ctx ctyp) 0 ctyps
+  | _ -> 8
+
+(* Heap values and stack values larger than this many bytes are returned
+   through a pointer argument. This avoids copies of large return values. *)
+let max_stack_return_size = 64
+
+let return_via_pointer l ctx ctyp = (not (is_stack_ctyp ctx ctyp)) || stack_ctyp_size l ctx ctyp > max_stack_return_size
+
+(* Functions with a stack return type that return through a pointer. *)
+let big_return_functions = ref IdSet.empty
+
 let rec insert_heap_returns ctx ret_ctyps = function
   | (CDef_aux (CDef_val (id, _, _, ret_ctyp, _), _) as cdef) :: cdefs ->
       cdef :: insert_heap_returns ctx (Bindings.add id ret_ctyp ret_ctyps) cdefs
@@ -681,7 +704,8 @@ let rec insert_heap_returns ctx ret_ctyps = function
       let gs = ngensym () in
       match Bindings.find_opt id ret_ctyps with
       | None -> raise (Reporting.err_general (id_loc id) ("Cannot find return type for function " ^ string_of_id id))
-      | Some ret_ctyp when not (is_stack_ctyp ctx ret_ctyp) ->
+      | Some ret_ctyp when return_via_pointer (id_loc id) ctx ret_ctyp && not (ctx_is_extern id ctx) ->
+          if is_stack_ctyp ctx ret_ctyp then big_return_functions := IdSet.add id !big_return_functions;
           CDef_aux (CDef_fundef (id, Return_via gs, args, fix_early_heap_return gs body), def_annot)
           :: insert_heap_returns ctx ret_ctyps cdefs
       | Some ret_ctyp ->
@@ -696,6 +720,51 @@ let rec insert_heap_returns ctx ret_ctyps = function
       Reporting.unreachable (id_loc id) __POS__ "Found function with return already re-written in insert_heap_returns"
   | cdef :: cdefs -> cdef :: insert_heap_returns ctx ret_ctyps cdefs
   | [] -> []
+
+(* A function that returns a stack value through a pointer can write the
+   return slot before it reads its last register, or before it throws an
+   exception. So a call to it returns into a temporary first, unless the
+   destination is the return slot of the caller, or a local variable of a
+   caller without a try block. *)
+let return_big_via_temporaries ctx =
+  let rec has_try (I_aux (instr, _)) =
+    match instr with
+    | I_try_block _ -> true
+    | I_block instrs -> List.exists has_try instrs
+    | I_if (_, t, e) -> List.exists has_try t || List.exists has_try e
+    | _ -> false
+  in
+  let rec safe_dest ~locals ret = function
+    | CL_id (Name (id, _), _) -> locals && not (Bindings.mem id ctx.registers)
+    | CL_id _ -> locals
+    | CL_field (clexp, _, _) | CL_tuple (clexp, _) -> safe_dest ~locals ret clexp
+    | CL_addr (CL_id (id, _)) -> (
+        match ret with Some ret -> Name.compare id ret = 0 | None -> false
+      )
+    | _ -> false
+  in
+  let fix ~locals ret instr exception_instrs =
+    match instr with
+    | I_aux (I_funcall (CR_one clexp, Call, ((f, _) as fid), args), (_, l))
+      when IdSet.mem f !big_return_functions && not (safe_dest ~locals ret clexp) ->
+        let ctyp = clexp_ctyp clexp in
+        let tmp = ngensym () in
+        [
+          iblock
+            ([idecl l ctyp tmp; ifuncall l (CL_id (tmp, ctyp)) fid args]
+            @ exception_instrs
+            @ [icopy l clexp (V_id (tmp, ctyp)); iclear ctyp tmp]
+            );
+        ]
+    | instr -> instr :: exception_instrs
+  in
+  List.map (function
+    | CDef_aux (CDef_fundef (id, heap_return, args, body), def_annot) ->
+        let ret = match heap_return with Return_via ret -> Some ret | Return_plain -> None in
+        let locals = not (List.exists has_try body) in
+        CDef_aux (CDef_fundef (id, heap_return, args, map_funcall (fix ~locals ret) body), def_annot)
+    | cdef -> cdef_map_funcall (fix ~locals:true None) cdef
+    )
 
 (**************************************************************************)
 (* 5. Optimizations                                                       *)
@@ -1579,7 +1648,7 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
         if fname = "reg_deref" then
           if is_stack_ctyp ctx ctyp then ksprintf string "  %s = *(%s);" (sgen_clexp_pure l x) c_args
           else sail_copy ~prefix:"  " ~suffix:";" (sgen_ctyp_name ctyp) "&%s, *(%s)" (sgen_clexp_pure l x) c_args
-        else if is_stack_ctyp ctx ctyp then
+        else if is_stack_ctyp ctx ctyp && (is_extern || not (IdSet.mem (fst f) !big_return_functions)) then
           string (Printf.sprintf "  %s = %s(%s%s);" (sgen_clexp_pure l x) fname (extra_arguments is_extern) c_args)
         else string (Printf.sprintf "  %s(%s%s, %s);" fname (extra_arguments is_extern) (sgen_clexp l x) c_args)
     | I_clear (ctyp, _) when is_stack_ctyp ctx ctyp -> empty
@@ -2307,7 +2376,7 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
           ]
     | CDef_val (id, _, arg_ctyps, ret_ctyp, _) ->
         if ctx_is_extern id ctx then []
-        else if is_stack_ctyp ctx ret_ctyp then
+        else if is_stack_ctyp ctx ret_ctyp && not (IdSet.mem id !big_return_functions) then
           [
             FunctionDeclaration
               (string
@@ -2362,7 +2431,7 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
                 ^^ parens (string (extra_params ()) ^^ string args)
                 ^^ hardline
             | Return_via gs ->
-                assert (not (is_stack_ctyp ctx ret_ctyp));
+                assert (return_via_pointer (id_loc id) ctx ret_ctyp);
                 string "void" ^^ space
                 ^^ string (class_impl_prefix ())
                 ^^ codegen_function_id id
@@ -2718,7 +2787,9 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
     try
       let cdefs, ctx = jib_of_ast env effect_info ast in
       (* let cdefs', _ = Jib_optimize.remove_tuples cdefs ctx in *)
+      big_return_functions := IdSet.empty;
       let cdefs = insert_heap_returns ctx Bindings.empty cdefs in
+      let cdefs = return_big_via_temporaries ctx cdefs in
 
       let recursive_functions = get_recursive_functions cdefs in
       let cdefs = optimize ~have_rts:(not Config.no_rts) ctx recursive_functions cdefs in
