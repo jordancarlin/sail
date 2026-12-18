@@ -1049,9 +1049,11 @@ let forward_copies ctx =
         I_aux (I_funcall (CR_one (subst clexp), ext, f, args), aux)
     | _ -> i
   in
-  let dest_name locals = function
+  (* Another pointer can point to a register that the instructions before the
+     copy read, so the only pointer destination is the return slot. *)
+  let dest_name ~is_ret locals = function
     | CL_id (id, _) when NameSet.mem id locals -> Some id
-    | CL_addr (CL_id (id, _)) when NameSet.mem id locals -> Some id
+    | CL_addr (CL_id (id, _)) when is_ret id -> Some id
     | _ -> None
   in
   let drop_clear tmp instrs =
@@ -1092,7 +1094,7 @@ let forward_copies ctx =
           match split tmp ctyp [] instrs with
           | Some (before, dest, after) -> (
               let before = drop_clear tmp before and after = drop_clear tmp after in
-              match dest_name locals dest with
+              match dest_name ~is_ret locals dest with
               | Some dest_id when Name.compare dest_id tmp <> 0 && ok tmp before dest_id after ->
                   opt (List.map (redirect tmp dest) before @ after)
               | _ -> decl :: opt instrs
