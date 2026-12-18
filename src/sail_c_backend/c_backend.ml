@@ -972,6 +972,107 @@ end
 
 let remove_stack_clears ctx = visit_cdefs (new Remove_stack_clears.visitor ctx)
 
+(* The registers that each function can write, directly or through the
+   functions it calls. A write through a reference other than the return
+   pointer can write any register of the referenced type. *)
+let register_writes ctx cdefs =
+  let registers_of_ctyp ctyp =
+    Bindings.fold
+      (fun id ctyp' ids -> if ctyp_equal ctyp ctyp' then IdSet.add id ids else ids)
+      ctx.registers IdSet.empty
+  in
+  let all_registers = Bindings.fold (fun id _ ids -> IdSet.add id ids) ctx.registers IdSet.empty in
+  let direct = ref Bindings.empty and callees = ref Bindings.empty in
+  List.iter
+    (function
+      | CDef_aux (CDef_fundef (f, ret, _, body), _) ->
+          let writes = ref IdSet.empty and calls = ref IdSet.empty in
+          let is_ret name = match ret with Return_via ret -> Name.compare name ret = 0 | Return_plain -> false in
+          let rec written = function
+            | CL_id (Name (id, _), _) when Bindings.mem id ctx.registers -> writes := IdSet.add id !writes
+            | CL_rmw (_, Name (id, _), _) when Bindings.mem id ctx.registers -> writes := IdSet.add id !writes
+            | CL_field (clexp, _, _) | CL_tuple (clexp, _) -> written clexp
+            | CL_addr (CL_id (name, _)) when is_ret name -> ()
+            | CL_addr clexp -> (
+                match clexp_ctyp clexp with
+                | CT_ref ctyp -> writes := IdSet.union (registers_of_ctyp ctyp) !writes
+                | _ -> writes := all_registers
+              )
+            | _ -> ()
+          in
+          let instr = function
+            | I_aux (I_copy (clexp, _), _) -> written clexp
+            | I_aux (I_funcall (creturn, extern_info, (g, _), _), _) -> (
+                (match creturn with CR_one clexp -> written clexp | CR_multi clexps -> List.iter written clexps);
+                match extern_info with Call when not (ctx_is_extern g ctx) -> calls := IdSet.add g !calls | _ -> ()
+              )
+            | _ -> ()
+          in
+          List.iter (iter_instr instr) body;
+          direct := Bindings.add f !writes !direct;
+          callees := Bindings.add f !calls !callees
+      | _ -> ()
+      )
+    cdefs;
+  let writes = ref !direct in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    writes :=
+      Bindings.mapi
+        (fun f ws ->
+          let ws' =
+            IdSet.fold
+              (fun g ws -> match Bindings.find_opt g !writes with Some ws_g -> IdSet.union ws ws_g | None -> ws)
+              (Bindings.find f !callees) ws
+          in
+          if IdSet.cardinal ws' > IdSet.cardinal ws then changed := true;
+          ws'
+        )
+        !writes
+  done;
+  !writes
+
+(* A register argument is passed without a copy. If the function then
+   changes the register, for example with an assignment or a vector update,
+   the argument can point to memory that is changed or freed. So a register
+   value of a heap type is copied before a call to a Sail function that can
+   write that register. *)
+let copy_register_args ctx cdefs =
+  let writes = register_writes ctx cdefs in
+  let rec register_root = function
+    | V_id (Name (id, _), _) when Bindings.mem id ctx.registers -> Some id
+    | V_field (cval, _, _) | V_tuple_member (cval, _, _) | V_ctor_unwrap (cval, _, _) -> register_root cval
+    | _ -> None
+  in
+  let copy_args call exception_check =
+    match call with
+    | I_aux (I_funcall (creturn, Call, (f, ctyp_args), args), ((_, l) as aux)) when not (ctx_is_extern f ctx) ->
+        let written = Option.value ~default:IdSet.empty (Bindings.find_opt f writes) in
+        let copies = ref [] in
+        let arg cval =
+          let ctyp = cval_ctyp cval in
+          match register_root cval with
+          | Some id when IdSet.mem id written && not (is_stack_ctyp ctx ctyp) ->
+              let gs = ngensym () in
+              copies := (gs, ctyp, cval) :: !copies;
+              V_id (gs, ctyp)
+          | _ -> cval
+        in
+        let args = List.map arg args in
+        if !copies = [] then call :: exception_check
+        else (
+          let copies = List.rev !copies in
+          let setup =
+            List.concat_map (fun (gs, ctyp, cval) -> [idecl l ctyp gs; icopy l (CL_id (gs, ctyp)) cval]) copies
+          in
+          let cleanup = List.map (fun (gs, ctyp, _) -> iclear ctyp gs) copies in
+          iblock (setup @ [I_aux (I_funcall (creturn, Call, (f, ctyp_args), args), aux)] @ cleanup) :: exception_check
+        )
+    | _ -> call :: exception_check
+  in
+  List.map (cdef_map_funcall copy_args) cdefs
+
 let optimize ~have_rts ctx recursive_functions cdefs =
   let nothing cdefs = cdefs in
   cdefs
@@ -2719,6 +2820,7 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
       let cdefs, ctx = jib_of_ast env effect_info ast in
       (* let cdefs', _ = Jib_optimize.remove_tuples cdefs ctx in *)
       let cdefs = insert_heap_returns ctx Bindings.empty cdefs in
+      let cdefs = copy_register_args ctx cdefs in
 
       let recursive_functions = get_recursive_functions cdefs in
       let cdefs = optimize ~have_rts:(not Config.no_rts) ctx recursive_functions cdefs in
