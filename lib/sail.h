@@ -977,6 +977,24 @@ static inline void sail_unsigned_sbits(sail_int *rop, const sbits op)
 
 void sail_signed(sail_int *rop, const lbits op);
 
+/* unsigned and signed of a bitvector of at most 64 bits, when the
+   result fits in a mach_int. */
+static inline mach_int sail_unsigned_sbits_int64(const sbits op)
+{
+  return (mach_int)op.bits;
+}
+
+static inline mach_int sail_signed_sbits_int64(const sbits op)
+{
+  if (op.len == 0) return 0;
+  return (mach_int)(op.bits << (64 - op.len)) >> (64 - op.len);
+}
+
+static inline mach_int sail_signed_fbits_int64(const fbits op, const mach_int len)
+{
+  return (mach_int)(op << (64 - len)) >> (64 - len);
+}
+
 mach_int fast_signed(const fbits, const uint64_t);
 mach_int fast_unsigned(const fbits);
 
