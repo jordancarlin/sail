@@ -1,0 +1,4 @@
+sail_ones = 0x00
+my_ones = 0xFF
+sail_ones = 0x0000000000000000
+my_ones = 0xFFFFFFFFFFFFFFFF

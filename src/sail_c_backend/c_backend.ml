@@ -246,8 +246,15 @@ let find_call_wrappers env ast =
                     Bindings.add id (Wrap_cmp (cmp, conv, i, j)) wrappers
                 | _ -> wrappers
               )
+            | Some (f, [arg]), _ when Option.is_some (conv_param arg) ->
+                let g, i = Option.get (conv_param arg) in
+                Bindings.add id (Wrap_compose (f, g, i)) wrappers
             | Some (f, args), _ when Id.compare f id <> 0 ->
-                let perm = List.map (fun a -> Option.bind (exp_id a) index) args in
+                let wrap_arg = function
+                  | E_aux (E_lit (L_aux (L_num n, _)), _) -> Some (Wrap_int n)
+                  | a -> Option.map (fun i -> Wrap_arg i) (Option.bind (exp_id a) index)
+                in
+                let perm = List.map wrap_arg args in
                 if List.for_all Option.is_some perm then
                   Bindings.add id (Wrap_call (f, List.map Option.get perm)) wrappers
                 else wrappers
@@ -533,6 +540,15 @@ end) : CONFIG = struct
       )
     | "eq_int", [AV_cval (v1, _); AV_cval (v2, _)] -> AE_val (AV_cval (V_call (Eq, [v1; v2]), typ))
     | "eq_bit", [AV_cval (v1, _); AV_cval (v2, _)] -> AE_val (AV_cval (V_call (Eq, [v1; v2]), typ))
+    (* get_slice_int(len, n, start) of 64-bit integers with a result of at most
+       64 bits, for example the body of to_bits. *)
+    | "get_slice_int", [(AV_cval (len, _) as l); (AV_cval (n, _) as x); (AV_cval (start, _) as st)]
+      when is_fint64 len && is_fint64 n && is_fint64 start -> (
+        match convert_typ ctx typ with
+        | CT_fbits _ -> AE_app (Pure_extern (mk_id "sail_get_slice_int_fbits", Some typ), [l; x; st], typ)
+        | CT_sbits 64 -> AE_app (Pure_extern (mk_id "sail_get_slice_int_sbits", Some typ), [l; x; st], typ)
+        | _ -> no_change
+      )
     | "zeros", [_] -> (
         match destruct_bitvector ctx.tc_env typ with
         | Some (Nexp_aux (Nexp_constant n, _)) when Z.leq n (Z.of_int 64) ->
@@ -661,7 +677,31 @@ end) : CONFIG = struct
     match id with
     | Sail_function id when !optimize_primops -> (
         let try_primop id args = try Some (analyze_primop' ctx id args typ) with Failure _ | Z.Overflow -> None in
-        match try_primop id args with
+        (* sail_ones(n) = not_vec(sail_zeros(n)) is a Sail function, not an
+           extern, so it has no peephole in analyze_primop'. Handle it and its
+           wrappers here. *)
+        let is_ones f =
+          match Bindings.find_opt f ctx.call_wrappers with
+          | Some (Wrap_compose (not_bits, zeros, 0)) ->
+              ctx_is_extern not_bits ctx && ctx_is_extern zeros ctx
+              && ctx_get_extern not_bits ctx = "not_bits"
+              && ctx_get_extern zeros ctx = "zeros"
+          | _ -> false
+        in
+        let ones_sbits () =
+          let is_ones_call =
+            is_ones id
+            ||
+            match Bindings.find_opt id ctx.call_wrappers with
+            | Some (Wrap_call (f, [Wrap_arg 0])) -> is_ones f
+            | _ -> false
+          in
+          match (is_ones_call, List.map (c_aval ctx) args, try convert_typ ctx typ with _ -> CT_unit) with
+          | true, [(AV_cval (n, _) as arg)], CT_sbits 64 when is_fint64 n ->
+              Some (AE_app (Pure_extern (mk_id "sail_ones_sbits", Some typ), [arg], typ))
+          | _ -> None
+        in
+        match match ones_sbits () with Some _ as aexp -> aexp | None -> try_primop id args with
         | Some aexp -> aexp
         | None -> (
             (* For a wrapper of an extern, try the peepholes of the extern. *)
@@ -703,9 +743,17 @@ end) : CONFIG = struct
                   )
                 | _ -> no_change
               )
-            | Some (Wrap_call (f, perm)) when ctx_is_extern f ctx && List.for_all (fun i -> i < List.length args) perm
-              -> (
-                let args' = List.map (List.nth args) perm in
+            | Some (Wrap_call (f, perm))
+              when ctx_is_extern f ctx
+                   && List.for_all (function Wrap_arg i -> i < List.length args | Wrap_int _ -> true) perm -> (
+                let args' =
+                  List.map
+                    (function
+                      | Wrap_arg i -> List.nth args i
+                      | Wrap_int n -> AV_lit (L_aux (L_num n, Parse_ast.Unknown), atom_typ (nconstant n))
+                      )
+                    perm
+                in
                 match try_primop f args' with
                 | Some (AE_app (Sail_function f', _, _)) when Id.compare f f' = 0 -> no_change
                 | Some aexp -> aexp

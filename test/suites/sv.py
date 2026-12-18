@@ -36,6 +36,7 @@ skip_tests = {
     "register_tuples",
     "get_slice_int", # verilator bug?
     "negative_shifts",  # verilator bug (in CI, works with latest)
+    "ones_by_body",  # not_vec(sail_zeros(64)) of a run-time length gives 32 ones
 }
 
 

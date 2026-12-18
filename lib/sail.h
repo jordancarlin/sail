@@ -930,6 +930,32 @@ static inline mach_int fast_max_int(const mach_int op1, const mach_int op2)
   return op1 > op2 ? op1 : op2;
 }
 
+/* ones of a run-time length of at most 64 bits. */
+static inline sbits sail_ones_sbits(const mach_int len)
+{
+  sbits rop = {(uint64_t)len, sail_mask64((uint64_t)len)};
+  return rop;
+}
+
+/* get_slice_int(len, n, start) of a 64-bit integer, where len <= 64. This is
+   n shifted right by start, so a negative start shifts left. */
+static inline fbits sail_get_slice_int_fbits(const mach_int len, const mach_int n, const mach_int start)
+{
+  uint64_t v;
+  if (start < 0) {
+    v = start <= -64 ? 0 : (uint64_t)n << (uint64_t)-start;
+  } else {
+    v = start >= 64 ? (n < 0 ? UINT64_MAX : 0) : (uint64_t)(n >> start);
+  }
+  return v & sail_mask64((uint64_t)len);
+}
+
+static inline sbits sail_get_slice_int_sbits(const mach_int len, const mach_int n, const mach_int start)
+{
+  sbits rop = {(uint64_t)len, sail_get_slice_int_fbits(len, n, start)};
+  return rop;
+}
+
 /* Extend a bitvector of at most 64 bits to len bits, where len <= 64. */
 static inline sbits sail_zero_extend_fbits_sbits(const fbits op, const mach_int len)
 {
