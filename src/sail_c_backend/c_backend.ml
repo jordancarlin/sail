@@ -972,11 +972,164 @@ end
 
 let remove_stack_clears ctx = visit_cdefs (new Remove_stack_clears.visitor ctx)
 
+(** This optimization looks for a stack temporary that is only written as a whole and then copied once into a local
+    variable or the return slot:
+
+    {v
+       create x : t;
+       ... // whole writes to x, no reads of x or y
+       y = x;
+    v}
+
+    The writes to x are redirected to y, and x and the copy are removed. This removes copies of large structs, for
+    example the result of a match that is then returned. *)
+module LabelSet = Set.Make (String)
+
+let forward_copies ctx =
+  let cval_reads cval = instr_reads ~direct:true (ijump Parse_ast.Unknown cval "x") in
+  let forwardable_ctyp ctyp =
+    (match ctyp with CT_struct _ | CT_variant _ | CT_tup _ -> true | _ -> false) && is_stack_ctyp ctx ctyp
+  in
+  let exit_label l =
+    (String.length l >= 19 && String.sub l 0 19 = "end_block_exception")
+    || (String.length l >= 12 && String.sub l 0 12 = "end_function")
+  in
+  let rec instr_labels acc (I_aux (instr, _)) =
+    match instr with
+    | I_label l -> LabelSet.add l acc
+    | I_block instrs | I_try_block instrs -> List.fold_left instr_labels acc instrs
+    | I_if (_, t, e) -> List.fold_left instr_labels (List.fold_left instr_labels acc t) e
+    | _ -> acc
+  in
+  let rec instr_targets acc (I_aux (instr, _)) =
+    match instr with
+    | I_goto l | I_jump (_, l) -> l :: acc
+    | I_block instrs | I_try_block instrs -> List.fold_left instr_targets acc instrs
+    | I_if (_, t, e) -> List.fold_left instr_targets (List.fold_left instr_targets acc t) e
+    | _ -> acc
+  in
+  let rec has_try (I_aux (instr, _)) =
+    match instr with
+    | I_try_block _ -> true
+    | I_block instrs -> List.exists has_try instrs
+    | I_if (_, t, e) -> List.exists has_try t || List.exists has_try e
+    | _ -> false
+  in
+  let rec whole tmp = function
+    | CL_id (id, _) -> Name.compare id tmp = 0
+    | CL_field (clexp, _, _) | CL_tuple (clexp, _) -> whole tmp clexp
+    | _ -> false
+  in
+  (* Every write to tmp is a whole write, and tmp is never read. *)
+  let rec only_whole_writes tmp (I_aux (instr, _) as i) =
+    match instr with
+    | I_block instrs | I_try_block instrs -> List.for_all (only_whole_writes tmp) instrs
+    | I_if (cval, t, e) ->
+        (not (NameSet.mem tmp (cval_reads cval)))
+        && List.for_all (only_whole_writes tmp) t
+        && List.for_all (only_whole_writes tmp) e
+    | I_copy (clexp, cval) when whole tmp clexp -> not (NameSet.mem tmp (cval_reads cval))
+    | I_funcall (CR_one clexp, _, _, args) when whole tmp clexp ->
+        not (List.exists (fun a -> NameSet.mem tmp (cval_reads a)) args)
+    | _ -> not (NameSet.mem tmp (instr_ids ~direct:false i))
+  in
+  let rec redirect tmp dest (I_aux (instr, aux) as i) =
+    let rec subst = function
+      | CL_id _ -> dest
+      | CL_field (clexp, f, ctyp) -> CL_field (subst clexp, f, ctyp)
+      | CL_tuple (clexp, n) -> CL_tuple (subst clexp, n)
+      | clexp -> clexp
+    in
+    match instr with
+    | I_block instrs -> I_aux (I_block (List.map (redirect tmp dest) instrs), aux)
+    | I_try_block instrs -> I_aux (I_try_block (List.map (redirect tmp dest) instrs), aux)
+    | I_if (cval, t, e) -> I_aux (I_if (cval, List.map (redirect tmp dest) t, List.map (redirect tmp dest) e), aux)
+    | I_copy (clexp, cval) when whole tmp clexp -> I_aux (I_copy (subst clexp, cval), aux)
+    | I_funcall (CR_one clexp, ext, f, args) when whole tmp clexp ->
+        I_aux (I_funcall (CR_one (subst clexp), ext, f, args), aux)
+    | _ -> i
+  in
+  let dest_name locals = function
+    | CL_id (id, _) when NameSet.mem id locals -> Some id
+    | CL_addr (CL_id (id, _)) when NameSet.mem id locals -> Some id
+    | _ -> None
+  in
+  let drop_clear tmp instrs =
+    filter_instrs (function I_aux (I_clear (_, id), _) -> Name.compare id tmp <> 0 | _ -> true) instrs
+  in
+  let optimize_body ~is_ret locals all_targets body =
+    let rec split tmp ctyp before = function
+      | I_aux (I_copy (clexp, V_id (tmp', ctyp')), _) :: after
+        when Name.compare tmp tmp' = 0 && ctyp_equal ctyp ctyp' && ctyp_equal ctyp (clexp_ctyp clexp) ->
+          Some (List.rev before, clexp, after)
+      | instr :: after -> split tmp ctyp (instr :: before) after
+      | [] -> None
+    in
+    let ok tmp before dest_id after =
+      List.for_all (only_whole_writes tmp) before
+      (* The destination is not used before the copy. The return slot can be
+         written before the copy, but not read. *)
+      && (let before = drop_clear dest_id before in
+          if is_ret dest_id then not (List.exists (fun i -> NameSet.mem dest_id (instr_reads ~direct:false i)) before)
+          else not (List.exists (fun i -> NameSet.mem dest_id (instr_ids ~direct:false i)) before)
+         )
+      && (not (List.exists (fun i -> NameSet.mem tmp (instr_ids ~direct:false i)) after))
+      &&
+      (* No jump into or out of the instructions before the copy, except to an
+         exit label. *)
+      let defined = List.fold_left instr_labels LabelSet.empty before in
+      let inner = List.fold_left instr_targets [] before in
+      List.for_all (fun l -> LabelSet.mem l defined || exit_label l) inner
+      && LabelSet.for_all
+           (fun l ->
+             let count xs = List.length (List.filter (fun x -> x = l) xs) in
+             count inner = count all_targets
+           )
+           defined
+    in
+    let rec opt = function
+      | (I_aux (I_decl (ctyp, tmp), _) as decl) :: instrs when forwardable_ctyp ctyp -> (
+          match split tmp ctyp [] instrs with
+          | Some (before, dest, after) -> (
+              let before = drop_clear tmp before and after = drop_clear tmp after in
+              match dest_name locals dest with
+              | Some dest_id when Name.compare dest_id tmp <> 0 && ok tmp before dest_id after ->
+                  opt (List.map (redirect tmp dest) before @ after)
+              | _ -> decl :: opt instrs
+            )
+          | None -> decl :: opt instrs
+        )
+      | I_aux (I_block block, aux) :: instrs -> I_aux (I_block (opt block), aux) :: opt instrs
+      | I_aux (I_if (cval, t, e), aux) :: instrs -> I_aux (I_if (cval, opt t, opt e), aux) :: opt instrs
+      | instr :: instrs -> instr :: opt instrs
+      | [] -> []
+    in
+    opt body
+  in
+  let rec decls acc (I_aux (instr, _)) =
+    match instr with
+    | I_decl (_, id) | I_init (_, id, _) -> NameSet.add id acc
+    | I_block instrs | I_try_block instrs -> List.fold_left decls acc instrs
+    | I_if (_, t, e) -> List.fold_left decls (List.fold_left decls acc t) e
+    | _ -> acc
+  in
+  function
+  | CDef_aux (CDef_fundef (function_id, heap_return, args, body), def_annot) when not (List.exists has_try body) ->
+      let locals = List.fold_left decls NameSet.empty body in
+      let locals = match heap_return with Return_via ret -> NameSet.add ret locals | Return_plain -> locals in
+      let all_targets = List.fold_left instr_targets [] body in
+      let is_ret id = match heap_return with Return_via ret -> Name.compare id ret = 0 | Return_plain -> false in
+      [
+        CDef_aux (CDef_fundef (function_id, heap_return, args, optimize_body ~is_ret locals all_targets body), def_annot);
+      ]
+  | cdef -> [cdef]
+
 let optimize ~have_rts ctx recursive_functions cdefs =
   let nothing cdefs = cdefs in
   cdefs
   |> (if !optimize_alias then List.concat_map remove_alias else nothing)
   |> (if !optimize_alias then combine_variables ctx else nothing)
+  |> (if !optimize_alias then List.concat_map (forward_copies ctx) else nothing)
   (* We need the runtime to initialize hoisted allocations *)
   |> ( if !optimize_hoist_allocations && have_rts then List.concat_map (hoist_allocations recursive_functions)
        else nothing
