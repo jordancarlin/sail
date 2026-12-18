@@ -589,6 +589,17 @@ end) : CONFIG = struct
         | CT_sbits _ -> AE_app (Pure_extern (mk_id "sail_unsigned_sbits", Some typ), args, typ)
         | _ -> no_change
       )
+    (* unsigned or signed of a bitvector of at most 64 bits whose result fits
+       in an int64_t. This avoids a conversion to lbits and sail_int. *)
+    | (("sail_unsigned" | "sail_signed") as f), [AV_cval (v, _)] when result_fits_int64 ctx typ -> (
+        match cval_ctyp v with
+        | CT_sbits _ -> AE_app (Pure_extern (mk_id (f ^ "_sbits_int64"), Some typ), args, typ)
+        | CT_fbits _ when f = "sail_unsigned" -> AE_val (AV_cval (V_call (Unsigned 64, [v]), typ))
+        | CT_fbits n when n > 0 ->
+            let len = AV_cval (V_lit (V_int (Z.of_int n), CT_fint 64), atom_typ (nint n)) in
+            AE_app (Pure_extern (mk_id (f ^ "_fbits_int64"), Some typ), [List.hd args; len], typ)
+        | _ -> no_change
+      )
     | "undefined_bit", _ -> AE_val (AV_cval (V_lit (V_bitvector (Sail_lib.zeros (Z.of_int 1)), CT_fbits 1), typ))
     | "undefined_bool", _ -> AE_val (AV_cval (V_lit (V_bool false, CT_bool), typ))
     | _, _ -> no_change

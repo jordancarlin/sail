@@ -1,0 +1,15 @@
+signed = 0
+signed = -1
+signed = -1
+signed = -4611686018427387904
+signed = -9223372036854775808
+signed = -2
+unsigned = 1
+unsigned = 9223372036854775807
+signed a = -1
+unsigned a = 1
+signed b = -4611686018427387903
+unsigned b = 4611686018427387905
+signed c = -9223372036854775807
+signed d = -2047
+unsigned d = 2049

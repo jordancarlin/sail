@@ -37,6 +37,7 @@ skip_tests = {
     "register_tuples",
     "top_let_bind",
     "extend_sbits",  # unsupported builtins
+    "int64_conversions",  # unsupported builtins
     "bits_int_add",  # bits plus integer is not truncated to a variable length
 }
 
