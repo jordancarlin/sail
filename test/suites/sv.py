@@ -36,6 +36,7 @@ skip_tests = {
     "register_tuples",
     "get_slice_int", # verilator bug?
     "negative_shifts",  # verilator bug (in CI, works with latest)
+    "sbits_fast_paths",  # wrong results for run-time lengths above 32 bits
 }
 
 

@@ -349,6 +349,12 @@ end) : CONFIG = struct
             if is_stack_ctyp ctx ctyp && not (never_optimize ctyp) then AV_cval (V_id (id, ctyp), typ) else v
         | _ -> v
       )
+    (* An abstract type variable with a machine-integer value, for example xlen. *)
+    | AV_abstract (id, typ) as v -> (
+        match Bindings.find_opt id ctx.abstracts with
+        | Some (ctyp, _) when is_stack_ctyp ctx ctyp -> AV_cval (V_id (Abstract id, ctyp), typ)
+        | _ -> v
+      )
     | AV_vector (v, typ) when is_bitvector v && List.length v <= 64 ->
         let bitstring = V_bitvector (Sail_lib.bits_of_bit_list (List.map value_of_aval_bit v)) in
         AV_cval (V_lit (bitstring, CT_fbits (List.length v)), typ)
@@ -470,12 +476,17 @@ end) : CONFIG = struct
       )
     | "eq_int", [AV_cval (v1, _); AV_cval (v2, _)] -> AE_val (AV_cval (V_call (Eq, [v1; v2]), typ))
     | "eq_bit", [AV_cval (v1, _); AV_cval (v2, _)] -> AE_val (AV_cval (V_call (Eq, [v1; v2]), typ))
-    | "zeros", [_] -> (
+    | "zeros", [arg] -> (
         match destruct_bitvector ctx.tc_env typ with
         | Some (Nexp_aux (Nexp_constant n, _)) when Z.leq n (Z.of_int 64) ->
             let n = Z.to_int n in
             AE_val (AV_cval (V_lit (V_bitvector (Sail_lib.zeros (Z.of_int n)), CT_fbits n), typ))
-        | _ -> no_change
+        | _ -> (
+            match (arg, try convert_typ ctx typ with _ -> CT_unit) with
+            | AV_cval (n, _), CT_sbits 64 when is_fint64 n ->
+                AE_app (Pure_extern (mk_id "sail_zeros_sbits", Some typ), [arg], typ)
+            | _ -> no_change
+          )
       )
     | "zero_extend", [(AV_cval (v, _) as arg); len] -> (
         match destruct_bitvector ctx.tc_env typ with
@@ -520,9 +531,24 @@ end) : CONFIG = struct
         AE_val (AV_cval (V_call (Bvor, [v1; v2]), typ))
     | "xor_bits", [AV_cval (v1, _); AV_cval (v2, _)] when ctyp_equal (cval_ctyp v1) (cval_ctyp v2) ->
         AE_val (AV_cval (V_call (Bvxor, [v1; v2]), typ))
-    | "vector_subrange", [AV_cval (vec, _); AV_cval (_, _); AV_cval (t, _)] -> (
+    | "vector_subrange", [AV_cval (vec, _); AV_cval (f, _); AV_cval (t, _)] -> (
         match convert_typ ctx typ with
         | CT_fbits n -> AE_val (AV_cval (V_call (Slice n, [vec; t]), typ))
+        (* A slice with run-time bounds of a bitvector of at most 64 bits. *)
+        | CT_sbits 64
+          when (match cval_ctyp vec with CT_fbits _ | CT_sbits _ -> true | _ -> false) && is_fint64 f && is_fint64 t ->
+            let len = V_call (Iadd, [V_call (Isub, [f; t]); V_lit (V_int Z.one, CT_fint 64)]) in
+            AE_val (AV_cval (V_call (Sslice 64, [vec; t; len]), typ))
+        | _ -> no_change
+      )
+    (* Shift a bitvector of at most 64 bits by a 64-bit integer. *)
+    | (("shiftl" | "shiftr") as f), [(AV_cval (vec, _) as x); (AV_cval (amt, _) as y)]
+      when is_fint64 amt && ctyp_equal (convert_typ ctx typ) (cval_ctyp vec) -> (
+        match cval_ctyp vec with
+        | CT_fbits n ->
+            let len = AV_cval (V_lit (V_int (Z.of_int n), CT_fint 64), atom_typ (nint n)) in
+            AE_app (Pure_extern (mk_id ("sail_" ^ f ^ "_fbits"), Some typ), [x; y; len], typ)
+        | CT_sbits _ -> AE_app (Pure_extern (mk_id ("sail_" ^ f ^ "_sbits"), Some typ), [x; y], typ)
         | _ -> no_change
       )
     | "slice", [AV_cval (vec, _); AV_cval (start, _); AV_cval (len, _)] -> (
@@ -531,12 +557,34 @@ end) : CONFIG = struct
         | CT_sbits 64 -> AE_val (AV_cval (V_call (Sslice 64, [vec; start; len]), typ))
         | _ -> no_change
       )
-    | "vector_update_subrange", [AV_cval (vec, _); AV_cval (_, _); AV_cval (lo, _); AV_cval (slice, _)] -> (
+    | ( "vector_update_subrange",
+        [(AV_cval (vec, _) as x); AV_cval (_, _); (AV_cval (lo, _) as l); (AV_cval (slice, _) as y)] ) -> (
         (* The type checker makes sure the slice fits in the vector. *)
         match (cval_ctyp vec, cval_ctyp lo, cval_ctyp slice) with
         | (CT_fbits _ | CT_sbits _), (CT_fint 64 | CT_constant _), CT_fbits _
           when ctyp_equal (convert_typ ctx typ) (cval_ctyp vec) ->
             AE_val (AV_cval (V_call (Set_slice, [vec; lo; slice]), typ))
+        | ((CT_fbits _ | CT_sbits _) as vt), (CT_fint 64 | CT_constant _), CT_sbits _
+          when ctyp_equal (convert_typ ctx typ) (cval_ctyp vec) ->
+            let f = match vt with CT_fbits _ -> "sail_set_slice_fbits_sbits" | _ -> "sail_set_slice_sbits_sbits" in
+            AE_app (Pure_extern (mk_id f, Some typ), [x; l; y], typ)
+        | _ -> no_change
+      )
+    (* Update one bit of an sbits at a 64-bit index. *)
+    | "vector_update", [(AV_cval (vec, _) as x); (AV_cval (i, _) as n); (AV_cval (b, _) as y)]
+      when is_fint64 i
+           && (match (cval_ctyp vec, cval_ctyp b) with CT_sbits _, CT_fbits 1 -> true | _ -> false)
+           && ctyp_equal (convert_typ ctx typ) (cval_ctyp vec) ->
+        AE_app (Pure_extern (mk_id "sail_update_sbits", Some typ), [x; n; y], typ)
+    (* Shift a bitvector of at most 64 bits by a bitvector of at most 64 bits. *)
+    | (("shift_bits_left" | "shift_bits_right") as f), [(AV_cval (vec, _) as x); (AV_cval (amt, _) as y)]
+      when ctyp_equal (convert_typ ctx typ) (cval_ctyp vec) -> (
+        let k = function CT_fbits _ -> Some "f" | CT_sbits _ -> Some "s" | _ -> None in
+        match (k (cval_ctyp vec), k (cval_ctyp amt), cval_ctyp vec) with
+        | Some kv, Some ka, CT_fbits n ->
+            let len = AV_cval (V_lit (V_int (Z.of_int n), CT_fint 64), atom_typ (nint n)) in
+            AE_app (Pure_extern (mk_id ("sail_" ^ f ^ "_" ^ kv ^ ka), Some typ), [x; y; len], typ)
+        | Some kv, Some ka, _ -> AE_app (Pure_extern (mk_id ("sail_" ^ f ^ "_" ^ kv ^ ka), Some typ), [x; y], typ)
         | _ -> no_change
       )
     | "bitvector_access", [AV_cval (vec, _); AV_cval (n, _)] -> AE_val (AV_cval (V_call (Bvaccess, [vec; n]), typ))
