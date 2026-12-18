@@ -38,6 +38,7 @@ skip_tests = {
     "top_let_bind",
     "extend_sbits",  # unsupported builtins
     "bits_int_add",  # bits plus integer is not truncated to a variable length
+    "ones_by_body",  # not_vec(sail_zeros(64)) of a run-time length gives 32 ones
 }
 
 

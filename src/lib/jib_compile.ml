@@ -93,7 +93,13 @@ let iblock1 = function [instr] -> instr | instrs -> iblock instrs
 
 type abstract_type_initialised = Initialised | Uninitialised
 
-type call_wrapper = Wrap_call of id * int list | Wrap_param of int | Wrap_cmp of id * id * int * int
+type wrap_arg = Wrap_arg of int | Wrap_int of Z.t
+
+type call_wrapper =
+  | Wrap_call of id * wrap_arg list
+  | Wrap_param of int
+  | Wrap_cmp of id * id * int * int
+  | Wrap_compose of id * id * int
 
 (** The context type contains two type-checking environments. ctx.local_env contains the closest typechecking
     environment, usually from the expression we are compiling, whereas ctx.tc_env is the global type checking
