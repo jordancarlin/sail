@@ -930,6 +930,103 @@ static inline mach_int fast_max_int(const mach_int op1, const mach_int op2)
   return op1 > op2 ? op1 : op2;
 }
 
+/* zeros of a run-time length of at most 64 bits. */
+static inline sbits sail_zeros_sbits(const mach_int len)
+{
+  sbits rop = {(uint64_t)len, 0};
+  return rop;
+}
+
+/* Shifts of a bitvector of at most 64 bits by an integer. */
+static inline fbits sail_shiftl_fbits(const fbits op, const mach_int n, const mach_int len)
+{
+  return n < 0 || n >= 64 ? 0 : (op << n) & sail_mask64((uint64_t)len);
+}
+
+static inline fbits sail_shiftr_fbits(const fbits op, const mach_int n, const mach_int len)
+{
+  (void)len;
+  return n < 0 || n >= 64 ? 0 : op >> n;
+}
+
+static inline sbits sail_shiftl_sbits(const sbits op, const mach_int n)
+{
+  sbits rop = {op.len, n < 0 || n >= 64 ? 0 : (op.bits << n) & sail_mask64(op.len)};
+  return rop;
+}
+
+static inline sbits sail_shiftr_sbits(const sbits op, const mach_int n)
+{
+  sbits rop = {op.len, n < 0 || n >= 64 ? 0 : op.bits >> n};
+  return rop;
+}
+
+/* Shifts of a bitvector of at most 64 bits by a bitvector of at most 64 bits.
+   The suffix gives the kinds of the value and the amount (f = fbits, s = sbits). */
+static inline mach_int sail_shift_amount(const uint64_t amt)
+{
+  return amt >= 64 ? 64 : (mach_int)amt;
+}
+
+static inline fbits sail_shift_bits_left_ff(const fbits op, const fbits amt, const mach_int len)
+{
+  return sail_shiftl_fbits(op, sail_shift_amount(amt), len);
+}
+
+static inline fbits sail_shift_bits_left_fs(const fbits op, const sbits amt, const mach_int len)
+{
+  return sail_shiftl_fbits(op, sail_shift_amount(amt.bits), len);
+}
+
+static inline sbits sail_shift_bits_left_sf(const sbits op, const fbits amt)
+{
+  return sail_shiftl_sbits(op, sail_shift_amount(amt));
+}
+
+static inline sbits sail_shift_bits_left_ss(const sbits op, const sbits amt)
+{
+  return sail_shiftl_sbits(op, sail_shift_amount(amt.bits));
+}
+
+static inline fbits sail_shift_bits_right_ff(const fbits op, const fbits amt, const mach_int len)
+{
+  return sail_shiftr_fbits(op, sail_shift_amount(amt), len);
+}
+
+static inline fbits sail_shift_bits_right_fs(const fbits op, const sbits amt, const mach_int len)
+{
+  return sail_shiftr_fbits(op, sail_shift_amount(amt.bits), len);
+}
+
+static inline sbits sail_shift_bits_right_sf(const sbits op, const fbits amt)
+{
+  return sail_shiftr_sbits(op, sail_shift_amount(amt));
+}
+
+static inline sbits sail_shift_bits_right_ss(const sbits op, const sbits amt)
+{
+  return sail_shiftr_sbits(op, sail_shift_amount(amt.bits));
+}
+
+/* Update a slice or one bit of a bitvector of at most 64 bits. The type
+   checker makes sure the slice and the index are in range. */
+static inline fbits sail_set_slice_fbits_sbits(const fbits op, const mach_int start, const sbits slice)
+{
+  return (op & ~(sail_mask64(slice.len) << start)) | (slice.bits << start);
+}
+
+static inline sbits sail_set_slice_sbits_sbits(const sbits op, const mach_int start, const sbits slice)
+{
+  sbits rop = {op.len, sail_set_slice_fbits_sbits(op.bits, start, slice)};
+  return rop;
+}
+
+static inline sbits sail_update_sbits(const sbits op, const mach_int n, const fbits bit)
+{
+  sbits rop = {op.len, (op.bits & ~(UINT64_C(1) << n)) | ((bit & 1) << n)};
+  return rop;
+}
+
 /* Extend a bitvector of at most 64 bits to len bits, where len <= 64. */
 static inline sbits sail_zero_extend_fbits_sbits(const fbits op, const mach_int len)
 {

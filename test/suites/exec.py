@@ -279,6 +279,7 @@ class ExecLemMwordsTests(ExecLemTests):
         "exists_tuple_order.sail": "--auto-mono does not case split in tuples",
         "exists_union_order.sail": "--auto-mono and tuples; presents an internal error we should fix, but unlikely to be a problem",
         "get_slice_int.sail": "need to inline function (or at least propagate the value in the types) to obtain bitvector size",
+        "sbits_fast_paths.sail": "--auto-mono cannot split run-time slice bounds",
         "hex_bits_backwards.sail": "function with unknown bitvector size; --auto-mono ought to complain",
         "lib_hex_bits_signed.sail": "function with unknown bitvector size; --auto-mono ought to complain",
         "issue136.sail": "bug: complains about false dependency on recursive call",
