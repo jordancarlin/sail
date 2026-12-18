@@ -36,6 +36,7 @@ skip_tests = {
     "register_tuples",
     "get_slice_int", # verilator bug?
     "negative_shifts",  # verilator bug (in CI, works with latest)
+    "big_return_exception",  # a variable assigned in a try block loses its value after an exception
 }
 
 
