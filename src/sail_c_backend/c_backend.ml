@@ -601,7 +601,33 @@ end) : CONFIG = struct
         else no_change
     | _ -> no_change
 
-  let optimize_anf ctx aexp = analyze_functions ctx analyze_primop (c_literals ctx aexp)
+  (* Build the message of an assertion only when the assertion fails, if the
+     message has no side effects. *)
+  let lazy_assert_messages ctx =
+    fold_aexp (function
+      | AE_aux
+          ( AE_let
+              ( Immutable,
+                id,
+                msg_typ,
+                msg,
+                AE_aux (AE_app (Extern (assert_id, ret), [cond; (AV_id (id', _) as msg_val)], typ), assert_annot),
+                let_typ
+              ),
+            annot
+          )
+        when string_of_id assert_id = "sail_assert" && Name.compare id id' = 0 && is_pure_aexp ctx.effect_info msg ->
+          let fail =
+            AE_aux
+              (AE_app (Extern (assert_id, ret), [AV_lit (mk_lit L_false, bool_typ); msg_val], typ), assert_annot)
+          in
+          let unit = AE_aux (AE_val (AV_lit (mk_lit L_unit, unit_typ)), assert_annot) in
+          AE_aux (AE_if (cond, unit, AE_aux (AE_let (Immutable, id, msg_typ, msg, fail, let_typ), annot), let_typ), annot)
+      | aexp -> aexp
+      )
+
+  let optimize_anf ctx aexp =
+    lazy_assert_messages ctx (analyze_functions ctx analyze_primop (c_literals ctx aexp))
 
   let unroll_loops = None
   let make_call_precise _ _ _ _ = true
