@@ -1,0 +1,6 @@
+xlen - 1 = 31
+2 * xlen = 64
+zeros = 0x00000000
+sign_extend = 0xFFFFFFF8
+truncate = 0x89ABCDEF
+xlen is 32

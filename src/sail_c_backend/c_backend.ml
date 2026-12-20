@@ -349,6 +349,14 @@ end) : CONFIG = struct
             if is_stack_ctyp ctx ctyp && not (never_optimize ctyp) then AV_cval (V_id (id, ctyp), typ) else v
         | _ -> v
       )
+    (* An abstract type with a stack type, for example an xlen that fits in
+       an int64_t, is a C value. *)
+    | AV_abstract (id, typ) as v -> (
+        match Bindings.find_opt id ctx.abstracts with
+        | Some (ctyp, _) when is_stack_ctyp ctx ctyp && not (never_optimize ctyp) ->
+            AV_cval (V_id (Abstract id, ctyp), typ)
+        | _ -> v
+      )
     | AV_vector (v, typ) when is_bitvector v && List.length v <= 64 ->
         let bitstring = V_bitvector (Sail_lib.bits_of_bit_list (List.map value_of_aval_bit v)) in
         AV_cval (V_lit (bitstring, CT_fbits (List.length v)), typ)
