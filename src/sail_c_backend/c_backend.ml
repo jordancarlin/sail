@@ -1655,7 +1655,35 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
           | "undefined_list", _ -> sprintf "UNDEFINED(%s)" (sgen_ctyp_name ctyp)
           | fname, _ -> fname
         in
-        if fname = "reg_deref" then
+        (* A constructor of a stack union with one argument writes the tag and
+           the payload into the destination, with no call and copy. The
+           argument must not read the destination. A pointer can point to a
+           register, so through a pointer the argument must not read a
+           register. *)
+        let inline_ctor =
+          match (ctyp, args) with
+          | CT_variant (vid, _), [arg] when (not is_extern) && is_stack_ctyp ctx ctyp -> (
+              let _, ctors = variant_constructor_bindings (id_loc vid) ctx ctyp in
+              let arg_reads = instr_reads ~direct:true (ijump l arg "x") in
+              let reads_register =
+                NameSet.exists (function Name (id, _) -> Bindings.mem id ctx.registers | _ -> false) arg_reads
+              in
+              match x with
+              | CL_id (id, _) when Bindings.mem (fst f) ctors && not (NameSet.mem id arg_reads) -> Some arg
+              | CL_addr (CL_id (id, _))
+                when Bindings.mem (fst f) ctors && (not (NameSet.mem id arg_reads)) && not reads_register ->
+                  Some arg
+              | _ -> None
+            )
+          | _ -> None
+        in
+        if Option.is_some inline_ctor then (
+          let dest = sgen_clexp_pure l x in
+          let ctor = sgen_id (fst f) in
+          ksprintf string "  %s.kind = Kind_%s;\n  %s.variants.%s = %s;" dest ctor dest ctor
+            (sgen_cval (Option.get inline_ctor))
+        )
+        else if fname = "reg_deref" then
           if is_stack_ctyp ctx ctyp then ksprintf string "  %s = *(%s);" (sgen_clexp_pure l x) c_args
           else sail_copy ~prefix:"  " ~suffix:";" (sgen_ctyp_name ctyp) "&%s, *(%s)" (sgen_clexp_pure l x) c_args
         else if is_stack_ctyp ctx ctyp then
