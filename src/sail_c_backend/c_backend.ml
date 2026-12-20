@@ -1451,6 +1451,116 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
   let squash_empty docs = List.filter (fun doc -> requirement doc > 0) docs
   let sq_separate_map sep f xs = separate sep (squash_empty (List.map f xs))
 
+  (* A match on an integer, enum or small bitvector compiles to a chain of
+     cases, where each case first tests the scrutinee against a literal and
+     goes to the next case if the test fails. For a long chain, a switch goes
+     straight to the first case that can match. Each case still does its own
+     test, so guards and repeated literals still work. *)
+  let switch_chains instrs =
+    let switch_ctyp = function CT_fint 64 | CT_enum _ | CT_fbits _ -> true | _ -> false in
+    let is_switch_lit = function
+      | V_lit ((V_int _ | V_member _ | V_bitvector _), ctyp) -> switch_ctyp ctyp
+      | _ -> false
+    in
+    (* The scrutinee, the literal and the label of the next case, if the block
+       starts with only declarations, copies of the scrutinee into its own
+       variables, and the test. *)
+    let case_test = function
+      | I_aux (I_block instrs, _) ->
+          let root aliases x = match List.assoc_opt x aliases with Some r -> r | None -> x in
+          let lookup_alias aliases = function
+            | V_id (x, ctyp) when switch_ctyp ctyp -> Some (root aliases x, ctyp)
+            | _ -> None
+          in
+          let eq_test aliases = function
+            | V_call (((Eq | Neq) as op), [a; b]) -> (
+                match (lookup_alias aliases a, lookup_alias aliases b) with
+                | Some (x, ctyp), None when is_switch_lit b -> Some (op, x, ctyp, b)
+                | None, Some (x, ctyp) when is_switch_lit a -> Some (op, x, ctyp, a)
+                | _ -> None
+              )
+            | _ -> None
+          in
+          let rec go declared aliases bools = function
+            | I_aux (I_decl (_, id), _) :: rest -> go (NameSet.add id declared) aliases bools rest
+            | I_aux (I_copy (CL_id (y, _), V_id (x, ctyp)), _) :: rest when NameSet.mem y declared && switch_ctyp ctyp
+              ->
+                go declared ((y, root aliases x) :: aliases) bools rest
+            | I_aux (I_init (_, y, Init_cval (V_id (x, ctyp))), _) :: rest when switch_ctyp ctyp ->
+                go (NameSet.add y declared) ((y, root aliases x) :: aliases) bools rest
+            | I_aux (I_copy (CL_id (b, CT_bool), cval), _) :: rest when NameSet.mem b declared -> (
+                match eq_test aliases cval with
+                | Some (Eq, x, ctyp, lit) -> go declared aliases ((b, (x, ctyp, lit)) :: bools) rest
+                | _ -> None
+              )
+            | I_aux (I_if (V_call (Bnot, [V_id (b, _)]), [I_aux (I_goto l, _)], []), _) :: _
+            | I_aux (I_jump (V_call (Bnot, [V_id (b, _)]), l), _) :: _ -> (
+                match List.assoc_opt b bools with Some (x, ctyp, lit) -> Some (x, ctyp, lit, l) | None -> None
+              )
+            | I_aux (I_jump (cval, l), _) :: _ -> (
+                match eq_test aliases cval with Some (Neq, x, ctyp, lit) -> Some (x, ctyp, lit, l) | _ -> None
+              )
+            | _ -> None
+          in
+          go NameSet.empty [] [] instrs
+      | _ -> None
+    in
+    let rec chain x ctyp acc = function
+      | (I_aux (I_block _, _) as block) :: (I_aux (I_label l, _) as next) :: rest -> (
+          match case_test block with
+          | Some (x', ctyp', lit, l') when Name.compare x x' = 0 && ctyp_equal ctyp ctyp' && l = l' ->
+              chain x ctyp ((block, next, lit) :: acc) rest
+          | _ -> (List.rev acc, block :: next :: rest)
+        )
+      | rest -> (List.rev acc, rest)
+    in
+    let rec opt = function
+      | (I_aux (I_block _, (_, loc)) as block) :: (I_aux (I_label _, _) :: _ as rest0) as instrs -> (
+          match case_test block with
+          | Some (x, ctyp, _, _) -> (
+              let cases, rest = chain x ctyp [] instrs in
+              match List.rev cases with
+              | (_, I_aux (I_label default, _), _) :: _ when List.length cases >= 4 ->
+                  let seen = Hashtbl.create 32 in
+                  let cases = List.map (fun (block, next, lit) -> (label "switch_case_", block, next, lit)) cases in
+                  let arms =
+                    List.filter_map
+                      (fun (l, _, _, lit) ->
+                        let lit = sgen_cval lit in
+                        if Hashtbl.mem seen lit then None
+                        else (
+                          Hashtbl.add seen lit ();
+                          Some (Printf.sprintf "case %s: goto %s;" lit l)
+                        )
+                      )
+                      cases
+                  in
+                  let switch =
+                    Printf.sprintf "switch (%s) { %s default: goto %s; }"
+                      (sgen_cval (V_id (x, ctyp)))
+                      (String.concat " " arms) default
+                  in
+                  iraw ~loc switch
+                  :: List.concat_map (fun (l, block, next, _) -> [ilabel ~loc l; opt_instr block; next]) cases
+                  @ opt rest
+              | _ -> opt_instr block :: opt rest0
+            )
+          | None -> opt_instr block :: opt rest0
+        )
+      | instr :: instrs -> opt_instr instr :: opt instrs
+      | [] -> []
+    and opt_instr (I_aux (instr, aux)) =
+      let instr =
+        match instr with
+        | I_block instrs -> I_block (opt instrs)
+        | I_try_block instrs -> I_try_block (opt instrs)
+        | I_if (cval, t, e) -> I_if (cval, opt t, opt e)
+        | instr -> instr
+      in
+      I_aux (instr, aux)
+    in
+    opt instrs
+
   let rec codegen_instr fid ctx (I_aux (instr, (_, l))) =
     match instr with
     | I_decl (ctyp, id) when is_stack_ctyp ctx ctyp -> ksprintf string "  %s %s;" (sgen_ctyp ctyp) (sgen_name id)
@@ -2376,7 +2486,7 @@ module Codegen (Config : CODEGEN_CONFIG) = struct
           [
             FunctionDefinition
               (function_header ^^ string "{"
-              ^^ jump 0 2 (separate_map hardline (codegen_instr id ctx) instrs)
+              ^^ jump 0 2 (separate_map hardline (codegen_instr id ctx) (switch_chains instrs))
               ^^ hardline ^^ string "}"
               );
           ]
