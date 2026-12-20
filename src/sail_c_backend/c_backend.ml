@@ -436,6 +436,19 @@ end) : CONFIG = struct
             && prove __POS__ ctx.local_env (nc_lteq m (nconstant (max_int 64)))
       )
 
+  (* True if the integer aval is never negative. *)
+  let nonneg_int ctx = function
+    | AV_cval (V_lit (V_int c, _), _) -> Z.geq c Z.zero
+    | av -> (
+        match destruct_range ctx.local_env (aval_typ av) with
+        | Some (_, _, n, _) -> (
+            match nexp_simp n with
+            | Nexp_aux (Nexp_constant n, _) -> Z.geq n Z.zero
+            | n -> prove __POS__ ctx.local_env (nc_gteq n (nint 0))
+          )
+        | None -> false
+      )
+
   let analyze_primop' ctx id args typ =
     let no_change = AE_app (Sail_function id, args, typ) in
     let args = List.map (c_aval ctx) args in
@@ -542,8 +555,10 @@ end) : CONFIG = struct
         | _ -> no_change
       )
     (* Shift a bitvector of at most 64 bits by a 64-bit integer. *)
+    (* A negative shift amount is not defined, so only use the fast path when
+       the amount is never negative. *)
     | (("shiftl" | "shiftr") as f), [(AV_cval (vec, _) as x); (AV_cval (amt, _) as y)]
-      when is_fint64 amt && ctyp_equal (convert_typ ctx typ) (cval_ctyp vec) -> (
+      when is_fint64 amt && nonneg_int ctx y && ctyp_equal (convert_typ ctx typ) (cval_ctyp vec) -> (
         match cval_ctyp vec with
         | CT_fbits n ->
             let len = AV_cval (V_lit (V_int (Z.of_int n), CT_fint 64), atom_typ (nint n)) in
