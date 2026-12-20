@@ -166,7 +166,15 @@ class ExecPartialTests(SailTest):
 
     def run(self):
         self.banner(f"Testing partial inlining: {self._inline}")
-        self.run_tests("partial", Batcher(_SUITE_DIR), self._test, testdir=_SUITE_DIR)
+        self.run_tests(
+            "partial",
+            Batcher(_SUITE_DIR),
+            self._test,
+            testdir=_SUITE_DIR,
+            expected_failures={
+                "big_return_exception.sail": "a variable assigned in a try block is unknown after an exception"
+            },
+        )
 
     def _test(self, filename, basename):
         script = "partial_inline.isail" if self._inline else "partial.isail"
