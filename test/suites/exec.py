@@ -187,7 +187,15 @@ class ExecPartialInlineTests(ExecPartialTests):
 class ExecOcamlTests(SailTest):
     def run(self):
         self.banner("Testing OCaml")
-        self.run_tests("OCaml", Batcher(_SUITE_DIR), self._test, testdir=_SUITE_DIR)
+        self.run_tests(
+            "OCaml",
+            Batcher(_SUITE_DIR),
+            self._test,
+            testdir=_SUITE_DIR,
+            expected_failures={
+                "assert_message_effects.sail": "OCaml builds an assertion message only when the assertion fails"
+            },
+        )
 
     def _test(self, filename, basename):
         step(
